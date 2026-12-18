@@ -10,11 +10,20 @@ Behavior:
   is enabled, in which case they are downmixed to stereo Opus.
 - All other audio codecs (DTS, DTS-HD, TrueHD, AC3, E-AC3, FLAC, PCM, etc.)
   are re-encoded to Opus using quality-focused VBR bitrates.
-- Audio normalization uses two-pass ffmpeg loudnorm (LRA=50, TP=-1.5 dBTP,
-  dual_mono=true for mono) with -23.0 LUFS default (-18.0 LUFS when --downmix
-  is active), or can be skipped with --no-norm.
-- Single high-quality 48 kHz resampling (soxr when available) with RFC 7845
-  OpusHead Input Sample Rate tagging so the MKV header displays the source rate.
+- Two-pass EBU R128 normalization: Pass 1 measures integrated loudness, true
+  peak and LRA with ffmpeg's ebur128 meter; Pass 2 applies one pure linear
+  volume= gain (no compression, no limiting, LRA untouched). If reaching the
+  target would push the true peak above --norm-tp, the target is auto-lowered
+  instead. Defaults: -23.0 LUFS (no downmix), -18.0 LUFS (nightmode/balanced),
+  -20.0 LUFS (standard/lfe), -1.5 dBTP ceiling. Skip with --no-norm.
+- Optional stereo downmix profiles, including 'lfe' (zero-phase 120 Hz
+  4th-order Butterworth LFE low-pass + LFE-preserving fold-down matrix).
+- Post-encode verification (default on, --no-verify to skip) re-measures every
+  encoded Opus track and warns about clipping risk, loudness drift, silence/
+  corruption and duration mismatches.
+- Single high-quality 48 kHz resampling (soxr when available, skipped for
+  native 48 kHz sources) with RFC 7845 OpusHead Input Sample Rate tagging so
+  the MKV header displays the source rate.
 - Preserves BCP-47 language tags, track names, track flags (default, forced,
   commentary, hearing/visual impaired, original), exact track order, and
   timestamp sync via mkvmerge -J (no mediainfo dependency).
@@ -42,10 +51,40 @@ from typing import Any
 # ---------------------------------------------------------------------------
 # Loudness normalization & Opus encoding constants
 # ---------------------------------------------------------------------------
-DEFAULT_NORM_I = -23.0          # EBU R128 film/surround default (LUFS)
-DEFAULT_DOWNMIX_NORM_I = -18.0  # Nightmode / TV / laptop downmix default (LUFS)
-DEFAULT_NORM_TP = -1.5          # True-peak ceiling (dBTP)
-LOUDNESS_LRA = 50.0             # ffmpeg loudnorm maximum LRA (prevents premature dynamic mode)
+# Pass 2 applies pure linear gain only, so a target is reached only when the
+# source's peak-to-loudness ratio leaves room under the true-peak ceiling;
+# otherwise the target is auto-lowered (dynamics are never compressed).
+DEFAULT_NORM_I = -23.0  # No downmix: EBU R128 programme loudness for surround/film
+DEFAULT_NORM_I_BY_DOWNMIX = {
+    # Dialogue-forward stereo for TV / laptop / late-night listening: surrounds
+    # and LFE are attenuated, so the peak-to-loudness ratio is low enough for -18.
+    "nightmode": -18.0,
+    "balanced": -18.0,
+    # Full-range cinematic fold-downs (keep surround energy, 'lfe' keeps the
+    # LFE): 2 dB more peak headroom so typical film PLRs (18-20 dB) still reach
+    # the target linearly instead of being auto-lowered title by title.
+    "standard": -20.0,
+    "lfe": -20.0,
+}
+# True-peak ceiling. Measured Opus overshoot on band-limited programme material
+# is ~0.1-0.7 dB (up to ~2 dB only on pathological full-band 20 kHz+ content),
+# so -1.5 dBTP keeps the decoded output below 0 dBTP in practice while costing
+# only 0.5 dB of loudness versus the -1.0 dBTP streaming norm. The post-encode
+# verification pass flags the rare tracks that still overshoot.
+DEFAULT_NORM_TP = -1.5
+NORM_I_RANGE = (-70.0, -5.0)   # Accepted --norm-i values (LUFS)
+NORM_TP_RANGE = (-20.0, 0.0)   # Accepted --norm-tp values (dBTP)
+SILENCE_GATE_LUFS = -70.0      # BS.1770 absolute gate: ebur128 reports -70.0 when nothing passes
+MIN_GAIN_DB = 1e-4             # Below this, Pass 2 skips the volume filter entirely
+
+# Post-encode verification thresholds
+VERIFY_TP_OVERSHOOT_DB = 1.0       # Warn when post-Opus TP > --norm-tp + this (normal overshoot is 0.1-0.7 dB)
+VERIFY_LOUDNESS_TOLERANCE_LU = 1.0 # Warn when post-Opus I deviates from the effective target by more
+VERIFY_DURATION_TOLERANCE_SEC = 0.25
+
+# 'lfe' downmix: zero-phase 4th-order Butterworth magnitude response, -3 dB at 120 Hz.
+LFE_LOWPASS_HZ = 120
+LFE_LOWPASS_DELAY_SEC = 0.04  # Half FIR length; firequalizer emits this much pre-ringing at negative PTS
 
 # Quality-first Opus VBR bitrates (kbps): ~64 kbps per full-range channel
 OPUS_BITRATE_BY_CHANNELS = {
@@ -59,7 +98,60 @@ OPUS_BITRATE_BY_CHANNELS = {
     8: 448,  # 7.1 (7 full-range channels; above opusenc 416k default)
 }
 
-DOWNMIX_MODES = ("nightmode", "balanced", "standard")
+DOWNMIX_MODES = ("nightmode", "balanced", "standard", "lfe")
+
+# FFmpeg standard channel layouts (`ffmpeg -layouts`) -> channel names in order.
+_NAMED_LAYOUT_CHANNELS: dict[str, tuple[str, ...]] = {
+    name: tuple(decomposition.split("+"))
+    for name, decomposition in (
+        ("mono", "FC"),
+        ("stereo", "FL+FR"),
+        ("2.1", "FL+FR+LFE"),
+        ("3.0", "FL+FR+FC"),
+        ("3.0(back)", "FL+FR+BC"),
+        ("4.0", "FL+FR+FC+BC"),
+        ("quad", "FL+FR+BL+BR"),
+        ("quad(side)", "FL+FR+SL+SR"),
+        ("3.1", "FL+FR+FC+LFE"),
+        ("5.0", "FL+FR+FC+BL+BR"),
+        ("5.0(back)", "FL+FR+FC+BL+BR"),
+        ("5.0(side)", "FL+FR+FC+SL+SR"),
+        ("4.1", "FL+FR+FC+LFE+BC"),
+        ("5.1", "FL+FR+FC+LFE+BL+BR"),
+        ("5.1(back)", "FL+FR+FC+LFE+BL+BR"),
+        ("5.1(side)", "FL+FR+FC+LFE+SL+SR"),
+        ("6.0", "FL+FR+FC+BC+SL+SR"),
+        ("6.0(front)", "FL+FR+FLC+FRC+SL+SR"),
+        ("3.1.2", "FL+FR+FC+LFE+TFL+TFR"),
+        ("hexagonal", "FL+FR+FC+BL+BR+BC"),
+        ("6.1", "FL+FR+FC+LFE+BC+SL+SR"),
+        ("6.1(back)", "FL+FR+FC+LFE+BL+BR+BC"),
+        ("6.1(front)", "FL+FR+LFE+FLC+FRC+SL+SR"),
+        ("7.0", "FL+FR+FC+BL+BR+SL+SR"),
+        ("7.0(front)", "FL+FR+FC+FLC+FRC+SL+SR"),
+        ("7.1", "FL+FR+FC+LFE+BL+BR+SL+SR"),
+        ("7.1(wide)", "FL+FR+FC+LFE+BL+BR+FLC+FRC"),
+        ("7.1(wide-side)", "FL+FR+FC+LFE+FLC+FRC+SL+SR"),
+        ("5.1.2", "FL+FR+FC+LFE+SL+SR+TFL+TFR"),
+        ("5.1.2(back)", "FL+FR+FC+LFE+BL+BR+TFL+TFR"),
+        ("octagonal", "FL+FR+FC+BL+BR+BC+SL+SR"),
+        ("cube", "FL+FR+BL+BR+TFL+TFR+TBL+TBR"),
+        ("5.1.4", "FL+FR+FC+LFE+SL+SR+TFL+TFR+TBL+TBR"),
+        ("5.1.6", "FL+FR+FC+LFE+SL+SR+TC+TFL+TFC+TFR+TBL+TBR"),
+        ("7.1.2", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR"),
+        ("7.1.4", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBL+TBR"),
+        ("7.1.6", "FL+FR+FC+LFE+BL+BR+SL+SR+TC+TFL+TFC+TFR+TBL+TBR"),
+        ("7.2.3", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBC+LFE2"),
+        ("9.1.4", "FL+FR+FC+LFE+BL+BR+FLC+FRC+SL+SR+TFL+TFR+TBL+TBR"),
+        ("9.1.6", "FL+FR+FC+LFE+BL+BR+FLC+FRC+SL+SR+TFL+TFR+TBL+TBR+TSL+TSR"),
+    )
+}
+_KNOWN_CHANNEL_NAMES = frozenset(
+    "FL FR FC LFE BL BR FLC FRC BC SL SR TC TFL TFC TFR TBL TBC TBR DL DR WL WR "
+    "SDL SDR LFE2 TSL TSR BFC BFL BFR SSL SSR TTL TTR BIL BIR".split()
+)
+# Channels mixed by the 'lfe' universal fold-down matrix (anything else is dropped).
+_LFE_MATRIX_CHANNELS = frozenset({"FL", "FR", "FC", "LFE", "FLC", "FRC", "SL", "SR", "BL", "BR", "BC"})
 
 # Precomputed Ogg CRC-32 lookup table (polynomial 0x04C11DB7, MSB-first, no final XOR)
 _OGG_CRC_TABLE = []
@@ -361,31 +453,23 @@ def patch_opus_input_sample_rate(opus_path: Path, sample_rate: int) -> bool:
 # Loudness normalization helpers
 # ---------------------------------------------------------------------------
 
-def _parse_loudnorm_json(stderr_output: str) -> dict[str, Any]:
-    """Extracts the loudnorm JSON block from ffmpeg stderr.
+_EBUR128_SUMMARY_RE = re.compile(r"\[Parsed_ebur128_\d+ @ [^\]]*\] Summary:")
+_EBUR128_FIELD_RES = {
+    "i": re.compile(r"^\s*I:\s+(\S+)\s+LUFS", re.MULTILINE),
+    "thresh": re.compile(r"^\s*Threshold:\s+(\S+)\s+LUFS", re.MULTILINE),
+    "lra": re.compile(r"^\s*LRA:\s+(\S+)\s+LU\b", re.MULTILINE),
+    "tp": re.compile(r"^\s*Peak:\s+(\S+)\s+dBFS", re.MULTILINE),
+}
 
-    Searches all balanced {...} blocks and returns the last valid JSON object
-    containing 'input_i', so filenames containing '{edition-...}' or '{imdb-...}'
-    in ffmpeg's header lines cannot break parsing.
+
+def _ebur128_meter(is_mono: bool) -> str:
+    """EBU R128 meter (integrated, LRA, 4x-oversampled true peak) for -f null passes.
+
+    framelog=verbose keeps the per-100 ms frame log below ffmpeg's -v info level;
+    only the end-of-stream summary is printed. Mono is measured as dual-mono so a
+    mono dialogue track lands at the same perceived loudness on stereo speakers.
     """
-    decoder = json.JSONDecoder()
-    last_match: dict[str, Any] | None = None
-    pos = 0
-    while True:
-        idx = stderr_output.find("{", pos)
-        if idx == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(stderr_output, idx)
-            if isinstance(obj, dict) and "input_i" in obj:
-                last_match = obj
-            pos = end
-        except json.JSONDecodeError:
-            pos = idx + 1
-
-    if last_match is None:
-        raise ValueError("No loudnorm JSON block containing 'input_i' found in ffmpeg stderr.")
-    return last_match
+    return "ebur128=peak=true:framelog=verbose" + (":dualmono=true" if is_mono else "")
 
 
 def _finite_float(value: Any, fallback: float | None) -> float | None:
@@ -397,26 +481,63 @@ def _finite_float(value: Any, fallback: float | None) -> float | None:
     return number if math.isfinite(number) else fallback
 
 
-def _extract_loudnorm_summary(ffmpeg_stderr: str) -> list[str]:
-    """Pulls the loudnorm Pass 2 summary lines out of ffmpeg stderr."""
-    summary_prefixes = (
-        "Input Integrated:",
-        "Input True Peak:",
-        "Input LRA:",
-        "Input Threshold:",
-        "Output Integrated:",
-        "Output True Peak:",
-        "Output LRA:",
-        "Output Threshold:",
-        "Normalization Type:",
-        "Target Offset:",
-    )
-    results = []
-    for line in ffmpeg_stderr.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(summary_prefixes):
-            results.append(stripped)
-    return results
+def _parse_ebur128_summary(stderr_output: str) -> dict[str, float | None]:
+    """Extracts integrated loudness, LRA, threshold and true peak from ebur128's summary.
+
+    Only the text after the *last* '[Parsed_ebur128_N @ ...] Summary:' marker is
+    parsed, so filenames echoed in ffmpeg's input banner can never be mistaken for
+    meter output. Integrated loudness at/below the -70 LUFS absolute gate (nothing
+    gated in: silent or near-silent track) and non-finite values map to None.
+    """
+    matches = list(_EBUR128_SUMMARY_RE.finditer(stderr_output))
+    if not matches:
+        raise ValueError("No ebur128 summary found in ffmpeg stderr.")
+    block = stderr_output[matches[-1].end():]
+
+    values: dict[str, float | None] = {}
+    for key, pattern in _EBUR128_FIELD_RES.items():
+        m = pattern.search(block)
+        if not m:
+            raise ValueError(f"ebur128 summary is missing the '{key}' field.")
+        values[key] = _finite_float(m.group(1), None)
+
+    integrated = values["i"]
+    if integrated is not None and integrated <= SILENCE_GATE_LUFS + 0.05:
+        values["i"] = None
+    return values
+
+
+def plan_linear_gain(
+    measured_i: float | None,
+    measured_tp: float | None,
+    norm_i: float,
+    norm_tp: float,
+) -> dict[str, Any] | None:
+    """Plans Pass 2's single linear gain from Pass 1 measurements.
+
+    gain = min(norm_i - measured_i, norm_tp - measured_tp): the loudness target is
+    reached exactly when the true peak allows it; otherwise the target is lowered
+    to measured_i + gain so peaks land on the ceiling with zero compression.
+    Returns None when the measurement cannot support a safe gain (silent track or
+    non-finite true peak).
+    """
+    if measured_i is None or not math.isfinite(measured_i):
+        return None
+    if measured_tp is None or not math.isfinite(measured_tp):
+        return None
+    needed_gain = norm_i - measured_i
+    max_linear_gain = norm_tp - measured_tp
+    gain_db = min(needed_gain, max_linear_gain)
+    if abs(gain_db) < MIN_GAIN_DB:
+        gain_db = 0.0
+    return {
+        "gain_db": gain_db,
+        "needed_gain": needed_gain,
+        "max_linear_gain": max_linear_gain,
+        "auto_lowered": needed_gain > max_linear_gain,
+        "effective_target": measured_i + gain_db,
+        "expected_tp": measured_tp + gain_db,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -430,12 +551,120 @@ def get_opus_bitrate_kbps(channels: int) -> int:
     return max(64, min(channels * 64, 512))
 
 
-def build_downmix_filter(channels: int, channel_layout: str, mode: str) -> str:
-    """Builds a layout-aware stereo pan filter with '<' renormalization (cannot clip).
+def layout_channel_names(channel_layout: str) -> tuple[str, ...] | None:
+    """Resolves an ffprobe channel_layout string to its ordered channel names.
+
+    Handles FFmpeg's named layouts ('5.1(side)', '7.1', ...) and explicit channel
+    lists ('FL+FR+FC+LFE+SL+SR' or '6 channels (FL+FR+...)'). Returns None for
+    unnamed/unknown layouts ('unknown', '6 channels', '').
+    """
+    raw = (channel_layout or "").strip()
+    named = _NAMED_LAYOUT_CHANNELS.get(raw.lower())
+    if named is not None:
+        return named
+    m = re.fullmatch(r"(?:\d+\s+channels\s*\(\s*)?([A-Za-z0-9]+(?:\+[A-Za-z0-9]+)+)\s*\)?", raw)
+    if m:
+        names = tuple(token.upper() for token in m.group(1).split("+"))
+        if all(name in _KNOWN_CHANNEL_NAMES for name in names):
+            return names
+    return None
+
+
+def _lfe_lowpass_chain(channel_selector: str) -> str:
+    """Zero-phase 120 Hz 4th-order Butterworth low-pass applied to the LFE channel only.
+
+    - asetpts=PTS-STARTPTS rebases the track to t=0 first. zero_phase=on emits
+      LFE_LOWPASS_DELAY_SEC of pre-ringing at negative PTS which atrim=start=0
+      removes; without the rebase a track starting at +0.5 s would keep that
+      pre-ringing (+40 ms A/V offset in the FLAC pipe) and a track starting at a
+      negative PTS would lose real audio. Container delays are re-applied by
+      mkvmerge --sync, so rebasing does not move the track.
+    - channel_selector is 'eq(chid,3)' (AV_CHAN_LOW_FREQUENCY) for named layouts
+      or 'eq(ch,3)' (positional) for unnamed layouts, whose chid is AV_CHAN_NONE.
+    - Non-LFE channels get a unity-gain (pure delay) FIR, so they pass unchanged.
+    """
+    gain = f"1/sqrt(1+(f/{LFE_LOWPASS_HZ})^8)"
+    return (
+        "asetpts=PTS-STARTPTS,"
+        f"firequalizer=gain='if({channel_selector},{gain},1)'"
+        f":scale=linlin:multi=on:delay={LFE_LOWPASS_DELAY_SEC}:fixed=on:zero_phase=on,"
+        "atrim=start=0"
+    )
+
+
+def _build_lfe_downmix_filter(channels: int, channel_layout: str, float_headroom: bool) -> str:
+    """LFE-preserving stereo fold-down ('--downmix lfe').
+
+    Matrix per side: 1.0*front + 0.707*FC + 1.0*front-wide + 0.707*side + 0.707*back
+    + 0.5*BC + 0.8*LFE (LFE low-passed at 120 Hz first). Channels absent from the
+    layout are ignored by pan. With float_headroom the pan uses '=' (no
+    renormalization): the float sum may exceed 0 dBFS, Pass 1 measures that true
+    peak and Pass 2's linear gain brings it back under --norm-tp. Without a
+    following measured gain (--no-norm) it uses '<' so 24-bit output cannot clip.
+    """
+    op = "=" if float_headroom else "<"
+    # Float pipeline: pan in an integer sample format would clip/renormalize in int math.
+    chain = ["aformat=sample_fmts=fltp"]
+
+    names = layout_channel_names(channel_layout)
+    if names is not None:
+        if "LFE" in names:
+            chain.append(_lfe_lowpass_chain("eq(chid,3)"))
+        chain.append(
+            f"pan=stereo"
+            f"|FL{op}1.0*FL+0.707*FC+1.0*FLC+0.707*SL+0.707*BL+0.5*BC+0.8*LFE"
+            f"|FR{op}1.0*FR+0.707*FC+1.0*FRC+0.707*SR+0.707*BR+0.5*BC+0.8*LFE"
+        )
+        return ",".join(chain)
+
+    # Positional fallbacks when channel_layout is omitted in container metadata
+    # (same channel-order assumptions as the other modes: 7.1 / 5.1 / 5.0).
+    if channels == 8:
+        chain.append(_lfe_lowpass_chain("eq(ch,3)"))
+        chain.append(
+            f"pan=stereo|c0{op}1.0*c0+0.707*c2+0.707*c4+0.707*c6+0.8*c3"
+            f"|c1{op}1.0*c1+0.707*c2+0.707*c5+0.707*c7+0.8*c3"
+        )
+        return ",".join(chain)
+    if channels == 6:
+        chain.append(_lfe_lowpass_chain("eq(ch,3)"))
+        chain.append(
+            f"pan=stereo|c0{op}1.0*c0+0.707*c2+0.707*c4+0.8*c3"
+            f"|c1{op}1.0*c1+0.707*c2+0.707*c5+0.8*c3"
+        )
+        return ",".join(chain)
+    if channels == 5:
+        chain.append(f"pan=stereo|c0{op}1.0*c0+0.707*c2+0.707*c3|c1{op}1.0*c1+0.707*c2+0.707*c4")
+        return ",".join(chain)
+
+    # Generic fallback for exotic unnamed layouts (consistent with other modes)
+    return "aresample=ochl=stereo"
+
+
+def lfe_downmix_unmixed_channels(channel_layout: str) -> list[str]:
+    """Channels of a named layout that the 'lfe' matrix does not fold down (e.g. heights)."""
+    names = layout_channel_names(channel_layout) or ()
+    return [name for name in names if name not in _LFE_MATRIX_CHANNELS]
+
+
+def build_downmix_filter(
+    channels: int,
+    channel_layout: str,
+    mode: str,
+    float_headroom: bool = False,
+) -> str:
+    """Builds a layout-aware stereo downmix filter.
+
+    The nightmode/balanced/standard profiles use pan '<' renormalization (cannot
+    clip). The 'lfe' profile uses '=' when float_headroom is set (a measured
+    linear gain follows in Pass 2) and '<' otherwise; see _build_lfe_downmix_filter.
 
     Uses ffprobe's channel_layout so '5.1' (BL/BR) and '5.1(side)' (SL/SR) both map
     their surround channels properly instead of silently dropping BL/BR to zero.
     """
+    if mode == "lfe":
+        return _build_lfe_downmix_filter(channels, channel_layout, float_headroom)
+
     layout = (channel_layout or "").strip().lower()
 
     if mode == "nightmode":
@@ -594,8 +823,13 @@ def extract_track_duration_sec(
     mkv_props: dict[str, Any],
     mkv_info: dict[str, Any],
     ffprobe_info: dict[str, Any] | None = None,
+    track_only: bool = False,
 ) -> float | None:
-    """Best-effort audio track duration in seconds from ffprobe + mkvmerge -J."""
+    """Best-effort audio track duration in seconds from ffprobe + mkvmerge -J.
+
+    With track_only=True, container-level durations (which may belong to a longer
+    video track) are not used as a fallback.
+    """
     raw_dur = stream.get("duration")
     if raw_dur not in (None, "", "N/A"):
         try:
@@ -614,7 +848,9 @@ def extract_track_duration_sec(
     val = _parse_hms_seconds(mkv_props.get("tag_duration"))
     if val:
         return val
-    container_ns = (mkv_info.get("container") or {}).get("properties", {}).get("duration")
+    if track_only:
+        return None
+    container_ns =(mkv_info.get("container") or {}).get("properties", {}).get("duration")
     if container_ns is not None:
         try:
             val = int(container_ns) / 1_000_000_000.0
@@ -645,6 +881,22 @@ def extract_track_delay_ms(mkv_props: dict[str, Any]) -> int:
         return 0
 
 
+def source_duration_candidates(track_duration_sec: float | None, track_delay_ms: int) -> list[float]:
+    """Plausible source track lengths for the post-encode duration check.
+
+    mkvmerge's DURATION statistics tag is the track's own length, while ffmpeg's
+    Matroska muxer writes the track's *end* timestamp (length + start delay), so
+    for delayed tracks both interpretations are accepted.
+    """
+    if not track_duration_sec or track_duration_sec <= 0:
+        return []
+    candidates = [track_duration_sec]
+    delay_sec = track_delay_ms / 1000.0
+    if delay_sec > 0 and track_duration_sec - delay_sec > 0:
+        candidates.append(track_duration_sec - delay_sec)
+    return candidates
+
+
 def extract_track_language(mkv_props: dict[str, Any], stream: dict[str, Any]) -> str:
     """Returns BCP-47 language_ietf when available, falling back to ISO 639-2 / 'und'."""
     for candidate in (
@@ -661,35 +913,19 @@ def extract_track_language(mkv_props: dict[str, Any], stream: dict[str, Any]) ->
 # Streaming audio conversion pipeline (ffmpeg -> opusenc)
 # ---------------------------------------------------------------------------
 
-def _measure_loudnorm(
-    source_file: Path,
-    stream_index: int,
-    downmix_filter: str | None,
-    norm_i: float,
-    norm_tp: float,
-    is_mono: bool,
+def _run_ffmpeg_analysis(
+    ffmpeg_args: list[str],
+    label: str,
     duration_sec: float | None = None,
-) -> dict[str, Any] | None:
-    """Pass 1: measures integrated loudness, true peak, LRA, and threshold directly from MKV."""
-    dual_mono_opt = ":dual_mono=true" if is_mono else ""
-    ln_measure = f"loudnorm=I={norm_i}:LRA={LOUDNESS_LRA}:tp={norm_tp}{dual_mono_opt}:print_format=json"
-    af_chain = f"{downmix_filter},{ln_measure}" if downmix_filter else ln_measure
+) -> tuple[int, str]:
+    """Runs an analysis-only ffmpeg command (`-f null`) with a live TTY progress bar.
 
-    print("   [Norm] Pass 1 — measuring loudness & true peak directly from source MKV...")
-    mono_note = ", dual_mono=true" if is_mono else ""
-    print(f"   [Norm] Targets: I={norm_i} LUFS, TP={norm_tp} dBTP, LRA={LOUDNESS_LRA} LU{mono_note}")
-
-    progress = _AudioProgress("Pass 1", duration_sec=duration_sec)
+    Returns (exit code, full stderr text).
+    """
+    progress = _AudioProgress(label, duration_sec=duration_sec)
     stats_args = ["-stats", "-stats_period", "0.25"] if progress.tty else ["-nostats"]
     ff_proc = subprocess.Popen(
-        [
-            "ffmpeg", "-hide_banner", "-v", "info", *stats_args,
-            "-drc_scale", "0",
-            "-i", str(source_file),
-            "-map", f"0:{stream_index}",
-            "-af", af_chain,
-            "-f", "null", "-",
-        ],
+        ["ffmpeg", "-hide_banner", "-v", "info", *stats_args, *ffmpeg_args],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         bufsize=0,
@@ -724,60 +960,240 @@ def _measure_loudnorm(
     finally:
         progress.clear()
 
-    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return ff_rc, b"".join(stderr_chunks).decode("utf-8", errors="replace")
+
+
+def _fmt_level(value: float | None, unit: str, fmt: str = ".1f") -> str:
+    return f"{value:{fmt}} {unit}" if value is not None else f"-inf {unit}"
+
+
+def _measure_loudness(
+    source_file: Path,
+    stream_index: int,
+    downmix_filter: str | None,
+    is_mono: bool,
+    duration_sec: float | None = None,
+) -> dict[str, float | None] | None:
+    """Pass 1: EBU R128 integrated loudness, LRA and true peak of exactly what Pass 2 encodes.
+
+    The downmix filter (if any) runs before the meter, in float, so downmix peaks
+    above 0 dBFS are measured unclipped. Returns {'i', 'tp', 'lra', 'thresh'} with
+    'i' = None for silent/near-silent tracks, or None if the meter output could
+    not be parsed.
+    """
+    meter = _ebur128_meter(is_mono)
+    af_chain = f"{downmix_filter},{meter}" if downmix_filter else meter
+
+    mono_note = " (mono measured as dual-mono)" if is_mono else ""
+    print(f"   [Norm] Pass 1 — measuring loudness, true peak & LRA (EBU R128){mono_note}...")
+    ff_rc, stderr_text = _run_ffmpeg_analysis(
+        [
+            "-drc_scale", "0",
+            "-i", str(source_file),
+            "-map", f"0:{stream_index}",
+            "-af", af_chain,
+            "-f", "null", "-",
+        ],
+        label="Pass 1",
+        duration_sec=duration_sec,
+    )
     if ff_rc != 0:
         for line in _clean_console_lines(stderr_text)[-20:]:
             print(f"   [ffmpeg] {line}", file=sys.stderr)
         raise RuntimeError(f"ffmpeg Pass 1 failed with exit code {ff_rc}.")
 
     try:
-        stats = _parse_loudnorm_json(stderr_text)
-    except Exception as exc:
-        print(f"   [Norm] WARNING: Could not parse loudnorm JSON ({exc}). Encoding without gain adjustment.", file=sys.stderr)
+        stats = _parse_ebur128_summary(stderr_text)
+    except ValueError as exc:
+        print(
+            f"   [Norm] WARNING: Could not parse the ebur128 summary ({exc}). "
+            f"Encoding without gain adjustment.",
+            file=sys.stderr,
+        )
         return None
 
-    measured_i = _finite_float(stats.get("input_i"), None)
-    if measured_i is None:
-        print("   [Norm] WARNING: Track appears silent (non-finite integrated loudness). Skipping gain adjustment.")
-        return None
-
-    measured_tp = _finite_float(stats.get("input_tp"), -99.0)
-    measured_lra = _finite_float(stats.get("input_lra"), 0.0)
-    measured_thresh = _finite_float(stats.get("input_thresh"), -70.0)
-    offset = _finite_float(stats.get("target_offset"), 0.0)
-    assert measured_tp is not None and measured_lra is not None
-    assert measured_thresh is not None and offset is not None
-
-    gain_db = norm_i - measured_i
-    projected_tp = measured_tp + gain_db
     print(
-        f"   [Norm] Measured: I={measured_i:.2f} LUFS, TP={measured_tp:.2f} dBTP, "
-        f"LRA={measured_lra:.2f} LU -> required gain {gain_db:+.2f} dB (offset {offset:+.2f})"
+        f"   [Norm] Measured: I={_fmt_level(stats['i'], 'LUFS')}, "
+        f"TP={_fmt_level(stats['tp'], 'dBTP')}, LRA={_fmt_level(stats['lra'], 'LU')}"
     )
-    if projected_tp > norm_tp:
-        print(
-            f"   [Norm] Note: Linear gain would push true peak to {projected_tp:.2f} dBTP "
-            f"(ceiling {norm_tp:.2f} dBTP); loudnorm will engage dynamic peak control."
+    return stats
+
+
+def _probe_duration_sec(media_path: Path) -> float | None:
+    """Container duration of a single-stream file (e.g. Ogg Opus) via ffprobe."""
+    try:
+        res = run_capture(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(media_path)],
+            check=False,
         )
-    elif measured_lra > LOUDNESS_LRA:
-        print(
-            f"   [Norm] Note: Source LRA ({measured_lra:.2f} LU) > {LOUDNESS_LRA:.1f} LU; "
-            f"loudnorm may engage dynamic mode."
+    except OSError:
+        return None
+    return _finite_float(res.stdout.strip(), None)
+
+
+def evaluate_verification(
+    post_i: float | None,
+    post_tp: float | None,
+    encoded_duration: float | None,
+    *,
+    norm_tp: float,
+    expected_i: float | None,
+    source_silent: bool | None,
+    source_durations: list[float],
+) -> tuple[list[str], list[str]]:
+    """Turns post-Opus measurements into (warnings, notes).
+
+    expected_i is the effective loudness target when a Pass 2 gain was applied
+    (None with --no-norm or when no gain could be planned); only then are the
+    --norm-tp overshoot and loudness-drift checks meaningful. source_silent is
+    True/False from Pass 1, or None when unknown (--no-norm / unparsable meter).
+    """
+    warnings: list[str] = []
+    notes: list[str] = []
+    normalized = expected_i is not None
+
+    # Silence / corruption
+    if post_i is None:
+        if source_silent:
+            notes.append("Output is silent, matching the silent source track.")
+        elif source_silent is False:
+            warnings.append(
+                "SILENT OUTPUT: encoded Opus has no measurable loudness although the "
+                "source measured non-silent in Pass 1 — the encode is likely corrupt."
+            )
+        else:
+            warnings.append(
+                "SILENT OUTPUT: encoded Opus has no measurable loudness (-inf / below "
+                "-70 LUFS gate). Check the source track if this is unexpected."
+            )
+
+    # True peak / clipping risk
+    if post_tp is not None:
+        if post_tp > 0.0:
+            warnings.append(
+                f"CLIPPING RISK: post-Opus true peak {post_tp:+.1f} dBTP exceeds 0.0 dBTP; "
+                f"fixed-point decoders/outputs will clip. Lower --norm-tp "
+                f"(currently {norm_tp:.1f}) or use a higher bitrate."
+                if normalized else
+                f"CLIPPING RISK: post-Opus true peak {post_tp:+.1f} dBTP exceeds 0.0 dBTP; "
+                f"fixed-point decoders/outputs will clip. Enable normalization (drop "
+                f"--no-norm) to keep peaks under --norm-tp."
+            )
+        elif normalized and post_tp > norm_tp + VERIFY_TP_OVERSHOOT_DB:
+            warnings.append(
+                f"TRUE-PEAK OVERSHOOT: post-Opus true peak {post_tp:+.1f} dBTP is "
+                f"{post_tp - norm_tp:.1f} dB above the {norm_tp:.1f} dBTP ceiling "
+                f"(Opus coding overshoot > {VERIFY_TP_OVERSHOOT_DB:.1f} dB)."
+            )
+
+    # Loudness drift (normalized tracks only)
+    if normalized and post_i is not None:
+        assert expected_i is not None
+        drift = post_i - expected_i
+        if abs(drift) > VERIFY_LOUDNESS_TOLERANCE_LU:
+            warnings.append(
+                f"LOUDNESS DRIFT: post-Opus integrated loudness {post_i:.1f} LUFS deviates "
+                f"{drift:+.1f} LU from the expected {expected_i:.1f} LUFS "
+                f"(tolerance ±{VERIFY_LOUDNESS_TOLERANCE_LU:.1f} LU)."
+            )
+
+    # Duration / sync sanity
+    if encoded_duration is None:
+        warnings.append("DURATION UNKNOWN: could not read the encoded Opus duration (file may be corrupt).")
+    elif source_durations:
+        reference = min(source_durations, key=lambda d: abs(encoded_duration - d))
+        delta = encoded_duration - reference
+        if abs(delta) > VERIFY_DURATION_TOLERANCE_SEC:
+            warnings.append(
+                f"DURATION MISMATCH: encoded {encoded_duration:.3f} s vs source "
+                f"{reference:.3f} s ({delta:+.3f} s, tolerance ±{VERIFY_DURATION_TOLERANCE_SEC:.2f} s)."
+            )
+    else:
+        notes.append("Duration check skipped (no per-track duration metadata in source).")
+
+    return warnings, notes
+
+
+def verify_opus_track(
+    opus_path: Path,
+    *,
+    is_mono: bool,
+    norm_tp: float,
+    expected_i: float | None,
+    source_silent: bool | None,
+    source_durations: list[float],
+    duration_sec: float | None = None,
+) -> dict[str, Any]:
+    """Post-encode verification: re-measures the decoded Opus file (EBU R128 + duration)."""
+    print(" - Verifying encoded Opus (EBU R128 loudness, true peak, LRA, duration)...")
+    ff_rc, stderr_text = _run_ffmpeg_analysis(
+        [
+            "-i", str(opus_path),
+            "-map", "0:a:0",
+            "-af", _ebur128_meter(is_mono),
+            "-f", "null", "-",
+        ],
+        label="Verify",
+        duration_sec=duration_sec,
+    )
+    stats: dict[str, float | None] = {"i": None, "tp": None, "lra": None}
+    decode_error: str | None = None
+    if ff_rc != 0:
+        decode_error = f"ffmpeg could not decode the encoded Opus file (exit code {ff_rc})"
+    else:
+        try:
+            stats.update(_parse_ebur128_summary(stderr_text))
+        except ValueError as exc:
+            decode_error = f"no loudness summary from the encoded Opus file ({exc})"
+
+    encoded_duration = _probe_duration_sec(opus_path)
+    if decode_error is not None:
+        warnings = [f"VERIFICATION FAILED: {decode_error} — the encoded track may be corrupt."]
+        notes: list[str] = []
+        if ff_rc != 0:
+            for line in _clean_console_lines(stderr_text)[-10:]:
+                print(f"   [ffmpeg] {line}", file=sys.stderr)
+    else:
+        warnings, notes = evaluate_verification(
+            stats["i"], stats["tp"], encoded_duration,
+            norm_tp=norm_tp,
+            expected_i=expected_i,
+            source_silent=source_silent,
+            source_durations=source_durations,
         )
+
+    dur_text = f"{encoded_duration:.3f} s" if encoded_duration is not None else "unknown"
+    if encoded_duration is not None and source_durations:
+        reference = min(source_durations, key=lambda d: abs(encoded_duration - d))
+        dur_text += f" (source {reference:.3f} s, Δ {encoded_duration - reference:+.3f} s)"
+    print(
+        f"   [Verify] Post-Opus: I={_fmt_level(stats['i'], 'LUFS')}, "
+        f"TP={_fmt_level(stats['tp'], 'dBTP')}, LRA={_fmt_level(stats['lra'], 'LU')}, "
+        f"duration {dur_text}"
+    )
+    if expected_i is not None and stats["i"] is not None:
+        print(f"   [Verify] Expected I={expected_i:.1f} LUFS (drift {stats['i'] - expected_i:+.1f} LU)")
+    for note in notes:
+        print(f"   [Verify] Note: {note}")
+    for warning in warnings:
+        print(f"   [Verify] !!! WARNING: {warning}", file=sys.stderr)
+    if not warnings:
+        print("   [Verify] OK")
 
     return {
-        "measured_i": measured_i,
-        "measured_tp": measured_tp,
-        "measured_lra": measured_lra,
-        "measured_thresh": measured_thresh,
-        "offset": offset,
+        "i": stats["i"],
+        "tp": stats["tp"],
+        "lra": stats["lra"],
+        "duration": encoded_duration,
+        "warnings": warnings,
+        "notes": notes,
     }
 
 
 def _pipe_ffmpeg_to_opusenc(
     ffmpeg_cmd: list[str],
     opusenc_cmd: list[str],
-    expect_loudnorm_summary: bool,
     duration_sec: float | None = None,
 ) -> None:
     """Streams lossless FLAC from ffmpeg stdout directly into opusenc stdin.
@@ -849,13 +1265,6 @@ def _pipe_ffmpeg_to_opusenc(
     ff_stderr_text = b"".join(ff_stderr_chunks).decode("utf-8", errors="replace")
     op_output_text = (op_stdout_bytes + op_stderr_bytes).decode("utf-8", errors="replace")
 
-    if expect_loudnorm_summary:
-        summary_lines = _extract_loudnorm_summary(ff_stderr_text)
-        if summary_lines:
-            print("   [Norm] Pass 2 result:")
-            for line in summary_lines:
-                print(f"          {line}")
-
     if ff_rc != 0 or op_proc.returncode != 0:
         if ff_stderr_text.strip():
             print("   [ffmpeg stderr]", file=sys.stderr)
@@ -890,72 +1299,117 @@ def convert_audio_track(
     no_norm: bool,
     has_soxr: bool,
     duration_sec: float | None = None,
-) -> tuple[Path, int, int]:
-    """Optionally downmixes & normalizes an audio stream and pipes straight to Opus."""
+    verify: bool = True,
+    source_durations: list[float] | None = None,
+) -> tuple[Path, int, int, dict[str, Any] | None]:
+    """Optionally downmixes & normalizes an audio stream, pipes it to Opus, then verifies it.
+
+    Returns (opus path, output channels, bitrate kbps, verification result or None).
+    """
     final_opus = temp_dir / f"track_{stream_index}_final.opus"
 
     should_downmix = downmix_mode is not None and channels > 2
     final_channels = 2 if should_downmix else channels
     is_mono = final_channels == 1
+    layout_desc = channel_layout or f"{channels}ch"
 
+    # Pass 1 measures the float-headroom variant of the downmix ('lfe' pan '=');
+    # Pass 2 keeps it only if a measured linear gain follows, else falls back to '<'.
     downmix_filter: str | None = None
     if should_downmix:
         assert downmix_mode is not None
-        downmix_filter = build_downmix_filter(channels, channel_layout, downmix_mode)
-        layout_desc = channel_layout or f"{channels}ch"
+        downmix_filter = build_downmix_filter(
+            channels, channel_layout, downmix_mode, float_headroom=not no_norm
+        )
         print(f" - Downmix ({downmix_mode}): {layout_desc} -> stereo")
+        if downmix_mode == "lfe":
+            names = layout_channel_names(channel_layout)
+            if "firequalizer" in downmix_filter:
+                selector = "positional c3" if names is None else "LFE channel"
+                print(
+                    f"   LFE low-pass: {LFE_LOWPASS_HZ} Hz 4th-order Butterworth, zero-phase "
+                    f"({selector}; delay-compensated, no A/V shift)"
+                )
+            elif downmix_filter.startswith("aresample"):
+                print("   LFE low-pass: skipped (unrecognized layout; generic aresample stereo fallback)")
+            else:
+                print("   LFE low-pass: skipped (layout has no LFE channel)")
+            unmixed = lfe_downmix_unmixed_channels(channel_layout)
+            if unmixed:
+                print(
+                    f"   Note: channels not covered by the lfe fold-down matrix are dropped: "
+                    f"{', '.join(unmixed)}"
+                )
         print(f"   Filter: {downmix_filter}")
     else:
-        layout_desc = channel_layout or f"{channels}ch"
         print(f" - Preserving channel layout ({layout_desc})")
 
     # Pass 1: loudness measurement (unless --no-norm)
-    norm_stats: dict[str, Any] | None = None
+    norm_stats: dict[str, float | None] | None = None
+    gain_plan: dict[str, Any] | None = None
+    source_silent: bool | None = None
     if no_norm:
         print(" - Normalization: disabled (--no-norm)")
     else:
-        norm_stats = _measure_loudnorm(
+        norm_stats = _measure_loudness(
             source_file=source_file,
             stream_index=stream_index,
             downmix_filter=downmix_filter,
-            norm_i=norm_i,
-            norm_tp=norm_tp,
             is_mono=is_mono,
             duration_sec=duration_sec,
         )
+        if norm_stats is not None:
+            source_silent = norm_stats["i"] is None
+            gain_plan = plan_linear_gain(norm_stats["i"], norm_stats["tp"], norm_i, norm_tp)
+            if source_silent:
+                print("   [Norm] Track is silent/near-silent (below the -70 LUFS gate). Skipping gain adjustment.")
+            elif gain_plan is None:
+                print("   [Norm] WARNING: True peak could not be measured. Skipping gain adjustment.", file=sys.stderr)
+
+    if gain_plan is not None:
+        assert norm_stats is not None and norm_stats["i"] is not None
+        print(
+            f"   [Norm] Pass 2 — pure linear gain {gain_plan['gain_db']:+.2f} dB "
+            f"(no compression, no limiting; LRA preserved)"
+        )
+        if gain_plan["auto_lowered"]:
+            print(
+                f"   [Norm] Target auto-lowered from {norm_i:.1f} to "
+                f"{gain_plan['effective_target']:.1f} LUFS to preserve dynamic range and stay "
+                f"within {norm_tp:.1f} dBTP without dynamic compression "
+                f"(would need {gain_plan['needed_gain']:+.2f} dB, peak headroom allows "
+                f"{gain_plan['max_linear_gain']:+.2f} dB)."
+            )
+        print(
+            f"   [Norm] Expected output: I={gain_plan['effective_target']:.1f} LUFS, "
+            f"TP={gain_plan['expected_tp']:.1f} dBTP, LRA={_fmt_level(norm_stats['lra'], 'LU')}"
+        )
+    elif should_downmix and downmix_mode == "lfe" and not no_norm:
+        assert downmix_mode is not None
+        # No gain follows, so the '=' pan could exceed 0 dBFS: renormalize instead.
+        downmix_filter = build_downmix_filter(channels, channel_layout, downmix_mode, float_headroom=False)
+        print("   [Norm] No linear gain will be applied; using the renormalized '<' pan (cannot clip).")
 
     # Pass 2 (or single-pass when --no-norm): filtergraph -> 48 kHz FLAC pipe -> opusenc
     af_parts: list[str] = []
     if downmix_filter:
         af_parts.append(downmix_filter)
-
-    if norm_stats is not None:
-        dual_mono_opt = ":dual_mono=true" if is_mono else ""
-        af_parts.append(
-            f"loudnorm=I={norm_i}:LRA={LOUDNESS_LRA}:tp={norm_tp}"
-            f":measured_I={norm_stats['measured_i']:.2f}"
-            f":measured_LRA={norm_stats['measured_lra']:.2f}"
-            f":measured_TP={norm_stats['measured_tp']:.2f}"
-            f":measured_thresh={norm_stats['measured_thresh']:.2f}"
-            f":offset={norm_stats['offset']:.2f}"
-            f":linear=true{dual_mono_opt}"
-            f":print_format=summary"
-        )
-        # loudnorm internally outputs 192 kHz; resample once cleanly to 48 kHz
+    if gain_plan is not None and gain_plan["gain_db"] != 0.0:
+        af_parts.append(f"volume={gain_plan['gain_db']:.4f}dB")
+    if source_sample_rate != 48000:
+        # Only non-48 kHz sources are resampled (once, soxr when available)
         af_parts.append(_build_resample_filter(has_soxr))
-    elif source_sample_rate != 48000:
-        af_parts.append(_build_resample_filter(has_soxr))
-
     af_parts.append("aformat=sample_fmts=s32:sample_rates=48000")
 
     bitrate_kbps = get_opus_bitrate_kbps(final_channels)
     print(f" - Streaming directly to Opus ({bitrate_kbps}k VBR, {final_channels}ch)...")
     print(f"   Source: {bitrate_info} ({source_sample_rate} Hz) -> Destination: Opus {bitrate_kbps}k ({final_channels}ch)")
+    print(f"   Pass 2 filter: {','.join(af_parts)}")
 
     stats_args = ["-stats", "-stats_period", "0.25"] if tty_stream() else ["-nostats"]
     ffmpeg_cmd = [
         "ffmpeg", "-hide_banner",
-        "-v", "info" if norm_stats is not None else "warning",
+        "-v", "warning",
         *stats_args,
         "-drc_scale", "0",
         "-i", str(source_file),
@@ -984,7 +1438,6 @@ def convert_audio_track(
     _pipe_ffmpeg_to_opusenc(
         ffmpeg_cmd=ffmpeg_cmd,
         opusenc_cmd=opusenc_cmd,
-        expect_loudnorm_summary=(norm_stats is not None),
         duration_sec=duration_sec,
     )
 
@@ -995,19 +1448,57 @@ def convert_audio_track(
                 f"(encoded natively at 48000 Hz, single resample)"
             )
 
-    return final_opus, final_channels, bitrate_kbps
+    verification: dict[str, Any] | None = None
+    if verify:
+        verification = verify_opus_track(
+            final_opus,
+            is_mono=is_mono,
+            norm_tp=norm_tp,
+            expected_i=gain_plan["effective_target"] if gain_plan is not None else None,
+            source_silent=source_silent,
+            source_durations=source_durations or [],
+            duration_sec=duration_sec,
+        )
+
+    return final_opus, final_channels, bitrate_kbps, verification
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
+def default_norm_i(downmix_mode: str | None) -> float:
+    """Mode-appropriate default loudness target (LUFS)."""
+    if downmix_mode is None:
+        return DEFAULT_NORM_I
+    return DEFAULT_NORM_I_BY_DOWNMIX.get(downmix_mode, DEFAULT_NORM_I)
+
+
+def _print_verification_summary(results: list[dict[str, Any]]) -> None:
+    """Per-file table of post-Opus measurements and any warnings."""
+    print("\n=== Verification Summary (post-Opus, EBU R128) ===")
+    for res in results:
+        ver = res["verification"]
+        dur = ver["duration"]
+        dur_text = f"{dur:.3f} s" if dur is not None else "unknown"
+        status = "OK" if not ver["warnings"] else f"{len(ver['warnings'])} WARNING(S)"
+        print(
+            f" TID {res['TID']} [{res['Desc']}]: I={_fmt_level(ver['i'], 'LUFS')} | "
+            f"TP={_fmt_level(ver['tp'], 'dBTP')} | LRA={_fmt_level(ver['lra'], 'LU')} | "
+            f"duration={dur_text} -> {status}"
+        )
+        for warning in ver["warnings"]:
+            print(f"     !!! {warning}")
+
+
 def main() -> None:
     """Main batch processing logic."""
+    lfe_note = f"{LFE_LOWPASS_HZ} Hz"
     parser = argparse.ArgumentParser(
         description=(
             "Batch processes MKV audio tracks to Opus using a streaming "
-            "ffmpeg loudnorm -> opusenc -> mkvmerge pipeline."
+            "ffmpeg -> opusenc -> mkvmerge pipeline with two-pass EBU R128 "
+            "pure-linear loudness normalization and post-encode verification."
         )
     )
     parser.add_argument(
@@ -1019,9 +1510,11 @@ def main() -> None:
         metavar="MODE",
         help=(
             "Downmix multi-channel (>2ch) tracks (including AAC/Opus) to stereo. "
-            "Optional MODE: 'nightmode' (default, Jellyfin NightmodeDialogue), "
-            "'balanced' (+6 dB dialogue lift, fuller music/ambience), or "
-            "'standard' (neutral ITU/RFC 7845)."
+            "Optional MODE: 'nightmode' (default when MODE is omitted; Jellyfin "
+            "NightmodeDialogue), 'balanced' (+6 dB dialogue lift, fuller music/"
+            "ambience), 'standard' (neutral ITU/RFC 7845), or 'lfe' (cinematic "
+            f"full-range fold-down that keeps the LFE: zero-phase {lfe_note} "
+            "4th-order Butterworth LFE low-pass, LFE mixed at 0.8 / -1.9 dB)."
         ),
     )
     parser.add_argument(
@@ -1030,8 +1523,12 @@ def main() -> None:
         default=None,
         metavar="LUFS",
         help=(
-            f"Target integrated loudness in LUFS "
-            f"(default: {DEFAULT_DOWNMIX_NORM_I} with --downmix, {DEFAULT_NORM_I} otherwise)."
+            "Target integrated loudness in LUFS. Reached with one linear gain when "
+            "the true-peak ceiling allows it, otherwise auto-lowered (no compression). "
+            f"Default: {DEFAULT_NORM_I} without --downmix (EBU R128), "
+            f"{DEFAULT_NORM_I_BY_DOWNMIX['nightmode']} for nightmode/balanced "
+            f"(dialogue-forward TV/laptop), {DEFAULT_NORM_I_BY_DOWNMIX['standard']} "
+            "for standard/lfe (cinematic full-range stereo)."
         ),
     )
     parser.add_argument(
@@ -1039,24 +1536,45 @@ def main() -> None:
         type=float,
         default=DEFAULT_NORM_TP,
         metavar="dBTP",
-        help=f"True-peak ceiling in dBTP (default: {DEFAULT_NORM_TP}).",
+        help=(
+            f"True-peak ceiling in dBTP (default: {DEFAULT_NORM_TP}; leaves headroom "
+            "for Opus coding overshoot, typically 0.1-0.7 dB)."
+        ),
     )
     parser.add_argument(
         "--no-norm",
         action="store_true",
         help="Disable loudness normalization completely (single-pass encode).",
     )
+    parser.add_argument(
+        "--verify",
+        dest="verify",
+        action="store_true",
+        default=True,
+        help=(
+            "Re-measure every encoded Opus track (loudness, true peak, LRA, duration) "
+            "and warn about clipping risk, loudness drift, silence/corruption or "
+            "duration mismatches (default: on)."
+        ),
+    )
+    parser.add_argument(
+        "--no-verify",
+        dest="verify",
+        action="store_false",
+        help="Skip the post-encode verification pass for maximum speed.",
+    )
     args = parser.parse_args()
 
     # Resolve loudness target: explicit --norm-i wins; otherwise mode-appropriate default
-    if args.norm_i is not None:
-        norm_i = args.norm_i
-    elif args.downmix is not None:
-        norm_i = DEFAULT_DOWNMIX_NORM_I
-    else:
-        norm_i = DEFAULT_NORM_I
+    norm_i = args.norm_i if args.norm_i is not None else default_norm_i(args.downmix)
+    if not args.no_norm:
+        if not (math.isfinite(norm_i) and NORM_I_RANGE[0] <= norm_i <= NORM_I_RANGE[1]):
+            parser.error(f"--norm-i must be between {NORM_I_RANGE[0]} and {NORM_I_RANGE[1]} LUFS.")
+        if not (math.isfinite(args.norm_tp) and NORM_TP_RANGE[0] <= args.norm_tp <= NORM_TP_RANGE[1]):
+            parser.error(f"--norm-tp must be between {NORM_TP_RANGE[0]} and {NORM_TP_RANGE[1]} dBTP.")
 
     has_soxr = check_tools()
+    batch_results: list[tuple[str, str]] = []
 
     dir_completed = Path("completed")
     dir_original = Path("original")
@@ -1085,6 +1603,7 @@ def main() -> None:
         intermediate_output_file = (current_dir / f"temp-output-{file_path.name}").resolve()
         source_abs = file_path.resolve()
         temp_dir: Path | None = None
+        file_status = "skipped (no audio streams)"
 
         try:
             print("-" * shutil.get_terminal_size(fallback=(80, 24)).columns)
@@ -1095,10 +1614,15 @@ def main() -> None:
             else:
                 print(
                     f"Normalization target: {norm_i} LUFS  |  "
-                    f"True-peak ceiling: {args.norm_tp} dBTP  |  LRA: {LOUDNESS_LRA} LU"
+                    f"True-peak ceiling: {args.norm_tp} dBTP  |  "
+                    f"Pure linear gain (target auto-lowered if peaks require; LRA preserved)"
                 )
             if args.downmix:
                 print(f"Downmix mode: {args.downmix} (applies to all audio tracks with >2 channels)")
+            print(
+                "Post-encode verification: "
+                + ("enabled" if args.verify else "DISABLED (--no-verify)")
+            )
 
             start_time = datetime.now()
             temp_dir = Path(tempfile.mkdtemp(prefix="mkvopusenc_"))
@@ -1129,6 +1653,7 @@ def main() -> None:
             processed_audio_by_tid: dict[int, dict[str, Any]] = {}
             processed_audio_files: list[dict[str, Any]] = []
             tids_of_reencoded_tracks: list[str] = []
+            verification_results: list[dict[str, Any]] = []
 
             print("\n=== Audio Track Analysis ===")
             for audio_stream_idx, stream in enumerate(audio_streams):
@@ -1159,6 +1684,9 @@ def main() -> None:
                 track_delay_ms = extract_track_delay_ms(mkv_props)
                 bitrate = extract_stream_bitrate_label(stream, mkv_props)
                 duration_sec = extract_track_duration_sec(stream, mkv_props, mkv_info, ffprobe_info)
+                track_duration_sec = extract_track_duration_sec(
+                    stream, mkv_props, mkv_info, ffprobe_info, track_only=True
+                )
 
                 layout_str = f"{channels}ch ({channel_layout})" if channel_layout else f"{channels}ch"
                 track_info = (
@@ -1186,7 +1714,7 @@ def main() -> None:
                     else:
                         print(f" -> Action: Re-encoding '{codec}' to Opus")
 
-                    opus_file, _, _ = convert_audio_track(
+                    opus_file, out_channels, _, verification = convert_audio_track(
                         stream_index=stream_index,
                         channels=channels,
                         channel_layout=channel_layout,
@@ -1200,7 +1728,15 @@ def main() -> None:
                         no_norm=args.no_norm,
                         has_soxr=has_soxr,
                         duration_sec=duration_sec,
+                        verify=args.verify,
+                        source_durations=source_duration_candidates(track_duration_sec, track_delay_ms),
                     )
+                    if verification is not None:
+                        verification_results.append({
+                            "TID": track_id,
+                            "Desc": f"{codec} {channel_layout or f'{channels}ch'} -> Opus {out_channels}ch",
+                            "verification": verification,
+                        })
 
                     entry = {
                         "TID": track_id,
@@ -1271,6 +1807,18 @@ def main() -> None:
             run_mkvmerge(mkvmerge_args)
             print("MKV creation complete.")
 
+            warning_count = sum(len(r["verification"]["warnings"]) for r in verification_results)
+            if verification_results:
+                _print_verification_summary(verification_results)
+            if not processed_audio_files:
+                file_status = "OK (remux only)"
+            elif not args.verify:
+                file_status = "OK (not verified)"
+            elif warning_count:
+                file_status = f"DONE with {warning_count} verification warning(s) — see log"
+            else:
+                file_status = "OK (verified)"
+
             # --- Move files to their final destinations ---
             print("\n=== File Management ===")
             dest_completed = dir_completed / file_path.name
@@ -1284,6 +1832,7 @@ def main() -> None:
             print(f"\nTotal processing time: {str(runtime).split('.')[0]}")
 
         except Exception as exc:
+            file_status = f"FAILED: {exc}"
             print(f"\nAn error occurred while processing '{file_path.name}': {exc}", file=sys.stderr)
             if intermediate_output_file.exists():
                 intermediate_output_file.unlink()
@@ -1298,6 +1847,11 @@ def main() -> None:
             sys.stdout = original_stdout
             sys.stderr = original_stderr
             log_file.close()
+            batch_results.append((file_path.name, file_status))
+
+    print("\n=== Batch Summary ===")
+    for name, status in batch_results:
+        print(f" {name}: {status}")
 
 
 if __name__ == "__main__":
