@@ -1,47 +1,29 @@
 # MkvOpusEnc
 
-Batch MKV audio processor (`MkvOpusEnc.py`) that normalizes and encodes non-AAC/Opus audio tracks to high-quality Opus VBR via a streaming `ffmpeg → opusenc → mkvmerge` pipeline while preserving all track metadata, flags, sync, and track order.
+Batch-convert MKV audio to Opus VBR while keeping video, subtitles, track order, languages, flags, and sync. The script streams audio from FFmpeg to `opusenc`, so it needs no temporary FLAC files.
 
-For full technical details (loudness defaults, bitrate table, downmix formulas, verification checks, installation guides, and pipeline internals), see [docs/README.md](docs/README.md).
+By default, MkvOpusEnc keeps surround sound, copies AAC and Opus tracks unchanged, and normalizes other audio before encoding. Surround layouts that Opus cannot represent are copied unchanged too.
 
-## Key Features
+## Quick start
 
-- **Smart codec handling:** Remuxes `aac` and `opus` untouched (or downmixes `>2ch` AAC/Opus when `--downmix` is used); encodes all other codecs to Opus VBR.
-- **Two-pass, pure-linear EBU R128 normalization:** Pass 1 measures loudness, true peak, and LRA (`ebur128`); Pass 2 applies a single `volume=` gain — no compression, no limiting, LRA untouched. If the target would push peaks above `--norm-tp`, the target is **auto-lowered** instead. Defaults: `-23.0 LUFS` (no downmix), `-18.0 LUFS` (`nightmode`/`balanced`), `-20.0 LUFS` (`standard`/`lfe`), `-1.5 dBTP`.
-- **Layout-aware stereo downmix:** `--downmix` supports `nightmode` (default, Jellyfin `NightmodeDialogue`), `balanced` (+6 dB dialogue lift), `standard` (neutral ITU/RFC 7845), and `lfe` (cinematic full-range fold-down that **keeps the LFE** through a zero-phase 120 Hz 4th-order Butterworth low-pass).
-- **Post-encode verification (default on):** Re-measures every encoded Opus track and warns about clipping risk, true-peak overshoot, loudness drift, silent/corrupt output, and duration mismatches. Skip with `--no-verify`.
-- **Fast & lossless piping:** Zero multi-GB temp FLACs; a single 48 kHz `soxr` resample only for non-48 kHz sources, with RFC 7845 `OpusHead` source sample-rate tagging.
-- **Full MKV preservation:** Keeps BCP-47 languages, track names, flags (`default`, `forced`, `commentary`, `hearing_impaired`, `visual_impaired`, `original`), exact `--track-order`, and exact `--sync` via `mkvmerge -J`. Always runs a clean remux to repair container/header issues.
+Install Python 3.8+ and put `ffmpeg`, `ffprobe`, `mkvmerge`, and `opusenc` on your `PATH`. See the [installation guide](docs/README.md#installation) for platform-specific commands.
 
-## Requirements
-
-Python 3.8+, `ffmpeg`, `ffprobe`, `mkvmerge`, and `opusenc` on `PATH` (see [docs/README.md#installation](docs/README.md#installation)).
-
-## Usage
-
-Run from a folder containing your `.mkv` files:
+Run one of these commands from the folder containing your MKVs and the script. Each run processes **all** `.mkv` files in that folder.
 
 ```bash
-python MkvOpusEnc.py                     # Preserve layouts (-23.0 LUFS), remux AAC/Opus
-python MkvOpusEnc.py --downmix           # NightmodeDialogue stereo downmix (-18.0 LUFS)
-python MkvOpusEnc.py --downmix balanced  # Dialogue-forward balanced downmix (-18.0 LUFS)
-python MkvOpusEnc.py --downmix standard  # Neutral ITU/RFC 7845 stereo downmix (-20.0 LUFS)
-python MkvOpusEnc.py --downmix lfe       # Cinematic LFE-preserving stereo downmix (-20.0 LUFS)
-python MkvOpusEnc.py --no-norm           # Skip loudness normalization
-python MkvOpusEnc.py --no-verify         # Skip the post-encode verification pass
+python3 MkvOpusEnc.py                                  # Keep surround
+python3 MkvOpusEnc.py --downmix                        # Stereo with clearer dialogue
+python3 MkvOpusEnc.py --downmix lfe --audio-drc mild   # Keep bass and soften loud passages
+python3 MkvOpusEnc.py --audio-restore declick,fft      # Reduce clicks and background noise
 ```
 
-| Option | Description |
-|---|---|
-| `--downmix [MODE]` | Downmix `>2ch` tracks (including AAC/Opus) to stereo: `nightmode` (default), `balanced`, `standard`, or `lfe`. |
-| `--norm-i LUFS` | Target integrated loudness (default: `-23.0`; `-18.0` for `nightmode`/`balanced`; `-20.0` for `standard`/`lfe`). Auto-lowered when peaks require it. |
-| `--norm-tp dBTP` | True-peak ceiling (default: `-1.5`). |
-| `--no-norm` | Disable loudness normalization completely. |
-| `--verify` / `--no-verify` | Enable (default) or skip post-encode verification. |
+Successful runs write new MKVs to `completed/`, move the source files to `original/`, and save per-file logs in `conv_logs/`.
 
-Outputs are organized into `completed/`, `original/`, and `conv_logs/`.
+## Common options
 
-## Documentation & Legacy
+- `--downmix [MODE]` converts surround tracks to stereo. Choose `nightmode` (when the mode is omitted), `balanced`, `standard`, or `lfe`.
+- `--audio-drc` accepts `off` (default), `mild`, `moderate`, or `strong` for mono and stereo output. `--audio-restore` accepts a comma-separated selection of `declick,declip,fft,nlmeans`. Applying either option re-encodes affected AAC and Opus tracks.
+- `--norm-i` sets the loudness target and `--norm-tp` sets the peak ceiling (default −1.5 dBTP). The target defaults to −23 LUFS with surround preserved, −18 for `nightmode` or `balanced`, and −20 for `standard` or `lfe`. Use `--no-norm` to skip normalization.
+- Verification checks each encoded track and the finished MKV by default. Review warnings in the logs or use `--no-verify` to skip both checks.
 
-- Detailed documentation: [docs/README.md](docs/README.md)
-- Archived previous versions: [legacy/MkvOpusEnc.ps1](legacy/MkvOpusEnc.ps1), [legacy/MkvOpusEnc.py](legacy/MkvOpusEnc.py)
+See the [technical reference](docs/README.md) for speaker layouts, filter settings, and verification thresholds, or run `python3 MkvOpusEnc.py --help`. Older versions are in [legacy/](legacy/).
